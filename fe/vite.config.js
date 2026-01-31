@@ -4,11 +4,11 @@ import tailwindcss from '@tailwindcss/vite'
 
 // https://vite.dev/config/
 export default defineConfig({
-<<<<<<< HEAD
+
   plugins: [react(),
         tailwindcss(),
   ],
-=======
+
   plugins: [react(), tailwindcss()],
   server: {
     proxy: {
@@ -19,5 +19,5 @@ export default defineConfig({
       },
     },
   },
->>>>>>> cca6e35c32672671dd191ebf5146fe8493e2060d
+
 })

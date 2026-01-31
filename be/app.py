@@ -4,6 +4,7 @@ from pydantic import BaseModel
 import aiohttp
 import asyncio
 import subprocess
+import sys
 import json
 import time
 from typing import Optional, Dict, Any, List
@@ -389,48 +390,151 @@ async def check_breach_data(email: str) -> Dict[str, Any]:
         return {"status": "error", "message": str(e)}
 
 # ============= Local OSINT Tools =============
+def _sanitize_maigret_username(s: str) -> str:
+    """Sanitize username for use in filenames (Windows-safe)."""
+    for c in r'\/:*?"<>|':
+        s = s.replace(c, "_")
+    return s.strip() or "user"
+
+
 def run_maigret(username: str) -> Dict[str, Any]:
+    """
+    Run Maigret username search. Maigret writes JSON to a file (not stdout).
+    We use -J simple -fo <tempdir> and read report_<username>_simple.json.
+    """
+    if not username or not username.strip():
+        return {"status": "no_results"}
+    uname = username.strip()
     try:
-        result = subprocess.run(
-            ["maigret", username, "-f", "json"],
-            capture_output=True,
-            text=True,
-            timeout=60
-        )
-        if result.returncode == 0:
-            lines = result.stdout.strip().split('\n')
+        with tempfile.TemporaryDirectory(prefix="maigret_") as tmpdir:
+            cmd = [
+                sys.executable, "-m", "maigret",
+                uname,
+                "-J", "simple",
+                "-fo", tmpdir,
+                "--no-progressbar",
+                "--no-color",
+                "--timeout", "15",
+            ]
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                cwd=os.getcwd(),
+            )
+            if result.returncode != 0 and result.stderr:
+                print(f"Maigret stderr: {result.stderr[:500]}")
+            # Report: report_<username>_simple.json (Maigret sanitizes username: / -> _)
+            safe_name = _sanitize_maigret_username(uname)
+            for suffix in ("_simple.json", "_ndjson.json"):
+                report_path = os.path.join(tmpdir, f"report_{safe_name}{suffix}")
+                if os.path.isfile(report_path):
+                    break
+            if not os.path.isfile(report_path):
+                for f in os.listdir(tmpdir):
+                    if f.startswith("report_") and (f.endswith("_simple.json") or f.endswith("_ndjson.json")):
+                        report_path = os.path.join(tmpdir, f)
+                        break
             output_data = {}
-            for line in lines:
-                try:
-                    data = json.loads(line)
-                    for site, site_data in data.items():
-                        if site_data.get("found"):
-                            output_data[site] = {"found": True, "url": site_data.get("url_user")}
-                except:
-                    continue
-            return output_data if output_data else {"status": "no_results"}
-        return {"status": "error", "message": result.stderr}
+            if os.path.isfile(report_path):
+                with open(report_path, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read().strip()
+                if content:
+                    # Simple format: single JSON object { "SiteName": { "status": {"status": "Claimed"}, "url_user": "..." }, ... }
+                    try:
+                        data = json.loads(content)
+                    except json.JSONDecodeError:
+                        # NDJSON: one object per line
+                        data = None
+                    if isinstance(data, dict):
+                        for site, site_data in data.items():
+                            if site in ("status", "message") or not isinstance(site_data, dict):
+                                continue
+                            st = site_data.get("status")
+                            if isinstance(st, dict):
+                                status_val = st.get("status") or st.get("id")
+                            else:
+                                status_val = str(st) if st else None
+                            if status_val == "Claimed" or site_data.get("found"):
+                                output_data[site] = {
+                                    "found": True,
+                                    "url": site_data.get("url_user") or site_data.get("url_main") or site_data.get("url"),
+                                }
+                    else:
+                        # NDJSON: one JSON object per line
+                        for line in content.split("\n"):
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                obj = json.loads(line)
+                                if not isinstance(obj, dict):
+                                    continue
+                                sitename = obj.get("sitename")
+                                st = obj.get("status") or {}
+                                status_val = (st.get("status") or st.get("id")) if isinstance(st, dict) else str(st)
+                                if (sitename and status_val == "Claimed") or obj.get("found"):
+                                    name = sitename or obj.get("site_name")
+                                    if name:
+                                        output_data[name] = {
+                                            "found": True,
+                                            "url": obj.get("url_user") or obj.get("url_main") or obj.get("url"),
+                                        }
+                            except json.JSONDecodeError:
+                                continue
+            if output_data:
+                return output_data
+            if result.returncode != 0:
+                err = (result.stderr or result.stdout or "Maigret failed").strip()[:500]
+                return {"status": "error", "message": err or f"Maigret exited with code {result.returncode}"}
+            return {"status": "no_results"}
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "message": "Maigret timed out (120s)"}
+    except FileNotFoundError:
+        return {"status": "error", "message": "Maigret not found. Install with: pip install maigret"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
+
 def run_holehe(email: str) -> Dict[str, Any]:
+    """
+    Run Holehe email registration check. Use python -m holehe so the same
+    Python/venv is used. Holehe prints [+]/[-]/[x]/[!] lines; we parse [+] as registered.
+    """
+    if not email or not email.strip():
+        return {"status": "no_results"}
     try:
+        cmd = [
+            sys.executable, "-m", "holehe",
+            email.strip(),
+            "--nocolor",
+        ]
         result = subprocess.run(
-            ["holehe", email],
+            cmd,
             capture_output=True,
             text=True,
-            timeout=60
+            timeout=120,
+            cwd=os.getcwd(),
         )
+        # Holehe prints: [+] domain ... for registered, [-] for not used, [x] rate limit, [!] error
         output_data = {}
-        if result.returncode == 0:
-            lines = result.stdout.strip().split('\n')
-            for line in lines:
-                if any(x in line.lower() for x in ["found", "registered", "✓"]):
-                    parts = line.split(':')
-                    if len(parts) >= 2:
-                        output_data[parts[0].strip()] = True
-            return output_data if output_data else {"status": "no_results"}
-        return {"status": "error", "message": result.stderr}
+        full_out = (result.stdout or "") + "\n" + (result.stderr or "")
+        for line in full_out.split("\n"):
+            line = line.strip()
+            if line.startswith("[+] "):
+                # [+] domain optional_extra_info -> domain is the first token after "[+] "
+                rest = line[4:].strip()
+                domain = rest.split()[0] if rest else ""
+                if domain and not domain.startswith("["):
+                    output_data[domain] = True
+        if result.returncode != 0 and not output_data and result.stderr:
+            return {"status": "error", "message": (result.stderr or result.stdout or "Holehe failed")[:500]}
+        return output_data if output_data else {"status": "no_results"}
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "message": "Holehe timed out (120s)"}
+    except FileNotFoundError:
+        return {"status": "error", "message": "Holehe not found. Install with: pip install holehe"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
