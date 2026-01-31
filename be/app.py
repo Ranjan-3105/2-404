@@ -44,11 +44,53 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+def _disable_transformers_return_dict(obj: Any) -> None:
+    seen: set[int] = set()
+    stack: list[Any] = [obj]
+    steps = 0
+    while stack and steps < 2000:
+        steps += 1
+        cur = stack.pop()
+        cur_id = id(cur)
+        if cur_id in seen:
+            continue
+        seen.add(cur_id)
+
+        cfg = getattr(cur, "config", None)
+        if cfg is not None and hasattr(cfg, "return_dict"):
+            try:
+                cfg.return_dict = False
+            except Exception:
+                pass
+        if hasattr(cur, "return_dict"):
+            try:
+                setattr(cur, "return_dict", False)
+            except Exception:
+                pass
+
+        try:
+            values = vars(cur).values()
+        except TypeError:
+            continue
+
+        for v in values:
+            if v is None:
+                continue
+            if isinstance(v, (list, tuple, set)):
+                for item in v:
+                    if hasattr(item, "config") or hasattr(item, "__dict__"):
+                        stack.append(item)
+            else:
+                if hasattr(v, "config") or hasattr(v, "__dict__"):
+                    stack.append(v)
+
 # Initialize GeoCLIP model globally (if available)
 geoclip_model = None
 if GEOCLIP_AVAILABLE:
     try:
         geoclip_model = GeoCLIP()
+        _disable_transformers_return_dict(geoclip_model)
     except Exception as e:
         print(f"Warning: Could not initialize GeoCLIP model: {e}")
 
@@ -87,6 +129,44 @@ class OSINTResponse(BaseModel):
     geolocation: Optional[Dict[str, Any]] = None
     audio_analysis: Optional[Dict[str, Any]] = None
 
+# ============= GeoCLIP helpers =============
+def _normalize_geoclip_top_result(top_result: Any) -> Dict[str, Any]:
+    latitude = None
+    longitude = None
+    place = None
+    confidence = 0.0
+
+    if isinstance(top_result, dict):
+        latitude = top_result.get("latitude")
+        longitude = top_result.get("longitude")
+        place = top_result.get("location") or top_result.get("place")
+        confidence = top_result.get("confidence", 0.0) or 0.0
+    elif isinstance(top_result, (list, tuple)):
+        parts = list(top_result)
+        if len(parts) >= 4 and isinstance(parts[0], str):
+            # (location, latitude, longitude, confidence)
+            place = parts[0]
+            latitude = parts[1]
+            longitude = parts[2]
+            confidence = parts[3]
+        elif len(parts) >= 3 and isinstance(parts[0], (int, float)) and isinstance(parts[1], (int, float)):
+            # (latitude, longitude, location?)
+            latitude = parts[0]
+            longitude = parts[1]
+            if len(parts) >= 3 and isinstance(parts[2], str):
+                place = parts[2]
+            if len(parts) >= 4 and isinstance(parts[3], (int, float)):
+                confidence = parts[3]
+        elif len(parts) == 2 and all(isinstance(x, (int, float)) for x in parts):
+            latitude, longitude = parts
+
+    return {
+        "latitude": float(latitude) if latitude is not None else None,
+        "longitude": float(longitude) if longitude is not None else None,
+        "place": str(place) if place else "Unknown",
+        "confidence": float(confidence) if confidence is not None else 0.0,
+    }
+
 # ============= GeoCLIP Geolocation Function =============
 async def process_image_geolocation(file_content: bytes) -> Dict[str, Any]:
     """
@@ -99,6 +179,15 @@ async def process_image_geolocation(file_content: bytes) -> Dict[str, Any]:
                 "status": "error",
                 "message": "GeoCLIP not available. Install with: pip install geoclip"
             }
+        if not file_content:
+            return {
+                "status": "error",
+                "message": "Empty image file"
+            }
+
+        # Some GeoCLIP internals can be loaded lazily; ensure transformers models
+        # return tuples instead of BaseModelOutput* to avoid tensor type issues.
+        _disable_transformers_return_dict(geoclip_model)
         
         # Debug: check what we received
         print(f"DEBUG: file_content type = {type(file_content)}")
@@ -121,26 +210,33 @@ async def process_image_geolocation(file_content: bytes) -> Dict[str, Any]:
             image = image.convert('RGB')
         
         # Run GeoCLIP prediction with top_k parameter
-        prediction = geoclip_model.predict(image, top_k=1)
+        # Some GeoCLIP builds accept a PIL Image, others accept a file path.
+        try:
+            prediction = geoclip_model.predict(image, top_k=1)
+        except Exception:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp_img:
+                tmp_path = tmp_img.name
+                image.save(tmp_path, format="PNG")
+            try:
+                prediction = geoclip_model.predict(tmp_path, top_k=1)
+            finally:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
         
-        # Extract results - GeoCLIP returns a list of predictions
-        if prediction and len(prediction) > 0:
-            # Get the top result
-            top_result = prediction[0] if isinstance(prediction, list) else prediction
-            
-            # GeoCLIP returns: {location: str, latitude: float, longitude: float, confidence: float}
-            latitude = top_result.get('latitude') if isinstance(top_result, dict) else None
-            longitude = top_result.get('longitude') if isinstance(top_result, dict) else None
-            place = top_result.get('location') if isinstance(top_result, dict) else top_result.get('place')
-            confidence = top_result.get('confidence') if isinstance(top_result, dict) else 0.0
-            
-            return {
-                "status": "success",
-                "latitude": float(latitude) if latitude else None,
-                "longitude": float(longitude) if longitude else None,
-                "place": str(place) if place else "Unknown",
-                "confidence": float(confidence) if confidence else 0.0
-            }
+        # Extract results - GeoCLIP may return a list/tuple or a dict
+        if prediction:
+            top_result = None
+            if isinstance(prediction, (list, tuple)):
+                top_result = prediction[0] if len(prediction) > 0 else None
+            else:
+                top_result = prediction
+
+            if top_result is not None:
+                normalized = _normalize_geoclip_top_result(top_result)
+                return {
+                    "status": "success",
+                    **normalized,
+                }
         else:
             return {
                 "status": "error",
@@ -152,9 +248,16 @@ async def process_image_geolocation(file_content: bytes) -> Dict[str, Any]:
         print(f"DEBUG: Error in geolocation: {str(e)}")
         print(f"DEBUG: Error type: {type(e)}")
         print(f"DEBUG: Traceback: {traceback.format_exc()}")
+        msg = str(e)
+        if "BaseModelOutputWithPooling" in msg and "linear(): argument 'input'" in msg:
+            msg = (
+                "GeoCLIP/transformers incompatibility detected (transformers return type). "
+                "Try pinning transformers to an older version and reinstalling, or ensure return_dict=False. "
+                f"Original error: {str(e)}"
+            )
         return {
             "status": "error",
-            "message": f"Image processing error: {str(e)}"
+            "message": f"Image processing error: {msg}"
         }
 
 # ============= Audio Processing with Whisper & Nyckel PII Detection =============
@@ -304,6 +407,8 @@ async def analyze_pii_simple(text: str) -> Dict[str, Any]:
     }
 
 # ============= Risk Score Calculation =============
+# Risk score is always 0-100. Factors: data breaches, same username everywhere, PII, geolocation.
+
 def calculate_risk_score(
     breach_count: int,
     username_platforms: int,
@@ -311,44 +416,58 @@ def calculate_risk_score(
     geolocation_confidence: float = 0.0
 ) -> tuple[float, str]:
     """
-    Calculate risk score (0-100) based on various factors:
-    - Email breaches: 1-10: +10, 11-30: +15, 30+: +50
-    - Username reuse: 1-10: +5, 11-20: +15, 20+: +40
-    - PII score: normalized (0-10 points)
-    - Geolocation confidence: normalized (0-10 points)
+    Calculate risk score (0-100) for an individual.
+
+    Data breach involvement (max 50 points):
+      - 1-10 breaches:  +5
+      - 11-30 breaches: +15
+      - 31-50 breaches: +30
+      - 50+ breaches:   +50
+
+    Same username everywhere / username reuse (max 40 points):
+      - 10-20 sites: +5
+      - 21-30 sites: +15
+      - 31+ sites:   +40
+
+    PII score: 0-10 points. Geolocation confidence: 0-10 points.
+    Total is capped at 100.
 
     Returns: (risk_score, risk_label)
     """
     total_score = 0.0
 
-    # Breach risk scoring (max 50 points)
-    if breach_count >= 30:
+    # 1. Data breach involvement (max 50 points)
+    # "lets say 1-10 data breach involvement risk score +5 10-30 some points like that"
+    if breach_count >= 50:
         total_score += 50
+    elif breach_count >= 31:
+        total_score += 30
     elif breach_count >= 11:
         total_score += 15
     elif breach_count >= 1:
-        total_score += 10
-
-    # Username reuse risk scoring (max 40 points)
-    if username_platforms >= 20:
-        total_score += 40
-    elif username_platforms >= 11:
-        total_score += 15
-    elif username_platforms >= 1:
         total_score += 5
+    # 0 breaches: +0
 
-    # PII detection risk (max 10 points)
-    pii_points = min(pii_score * 10, 10.0)
-    total_score += pii_points
+    # 2. Same username everywhere — more sites = higher risk (max 40 points)
+    # "if same username on 10-20 sites then risk score +5"
+    if username_platforms >= 31:
+        total_score += 40
+    elif username_platforms >= 21:
+        total_score += 15
+    elif username_platforms >= 10:
+        total_score += 5
+    # 0-9 sites: +0
 
-    # Geolocation confidence bonus (max 10 points) - higher confidence = more risk (more data exposed)
-    geo_points = min(geolocation_confidence * 10, 10.0)
-    total_score += geo_points
+    # 3. PII detection (max 10 points)
+    total_score += min(pii_score * 10, 10.0)
 
-    # Ensure score is between 0-100
+    # 4. Geolocation confidence — more exposed = higher risk (max 10 points)
+    total_score += min(geolocation_confidence * 10, 10.0)
+
+    # Always between 0 and 100 (clamped)
     total_score = min(max(total_score, 0.0), 100.0)
 
-    # Determine risk label
+    # Risk label
     if total_score >= 80:
         risk_label = "CRITICAL"
     elif total_score >= 60:

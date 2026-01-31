@@ -3,19 +3,44 @@
 .env.local
 .env.*.local
 
-# Node modules
+# Node modules (never commit - run npm install)
 node_modules/
+**/node_modules/
 npm-debug.log*
+.npm
 
-# Python
+# Python - virtual envs and caches (never commit - run pip install)
 __pycache__/
+**/__pycache__/
 *.py[cod]
 *$py.class
 *.so
 .Python
 env/
 venv/
+.venv/
 ENV/
+**/venv/
+**/.venv/
+*.egg-info/
+.eggs/
+
+# Build / dist
+dist/
+build/
+*.egg
+
+# Maigret / tools output
+results/
+maigret_*/
+*.pth
+*.pt
+
+# Large media / test files (optional - uncomment if you don't want to push)
+# test_audio_*.ogg
+# test_audio_*.mp3
+# *.wav
+# *.mp4
 
 # IDE
 .vscode/

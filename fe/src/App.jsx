@@ -176,6 +176,8 @@ export default function App() {
             maigret_results: data.maigret_results || {},
             holehe_results: data.holehe_results || {},
             summary: data.summary || {},
+            risk_score: data.risk_score ?? 0,
+            risk_label: data.risk_label ?? 'UNKNOWN',
             geolocation: data.geolocation || null,
             audio_analysis: data.audio_analysis || null
           });
@@ -205,6 +207,8 @@ export default function App() {
           maigret_results: data.maigret_results || {},
           holehe_results: data.holehe_results || {},
           summary: data.summary || {},
+          risk_score: data.risk_score ?? 0,
+          risk_label: data.risk_label ?? 'UNKNOWN',
           geolocation: data.geolocation || null,
           audio_analysis: data.audio_analysis || null
         });
